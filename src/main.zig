@@ -1,7 +1,7 @@
 //! umn - Interactive file finder with fuzzy matching
 //!
 //! This is the main entry point for the umn application.
-//! It demonstrates Zig 0.16's new std.Io interface with buffered writers.
+//! Uses Zig 0.16's std.Io interface with buffered writers.
 //!
 //! Usage:
 //!   umn [directory]       # Interactive search in directory (default: current)
@@ -11,24 +11,31 @@ const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 const ui = @import("ui.zig");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    // Collect args from the new args iterator
+    var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer args_iter.deinit();
+
+    var args_list: std.ArrayList([]const u8) = .empty;
+    defer args_list.deinit(allocator);
+    while (args_iter.next()) |arg| {
+        try args_list.append(allocator, arg);
+    }
+    const args = args_list.items;
 
     // Check for filter-only mode (like fzf -f)
     if (args.len > 2 and (std.mem.eql(u8, args[1], "--filter") or std.mem.eql(u8, args[1], "-f"))) {
-        try filterMode(allocator, args[2]);
+        try filterMode(allocator, io, args[2]);
         return;
     }
 
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = if (args.len > 1) blk: {
         if (args[1].len > 0 and args[1][0] == '~') {
-            const home = std.posix.getenv("HOME") orelse break :blk args[1];
+            const home = init.environ_map.get("HOME") orelse break :blk args[1];
 
             if (args[1].len == 1) {
                 break :blk home;
@@ -49,7 +56,7 @@ pub fn main() !void {
         files.deinit(allocator);
     }
 
-    collectFiles(allocator, path, &files) catch |err| {
+    collectFiles(allocator, io, path, &files) catch |err| {
         std.debug.print("Error reading directory '{s}': {}\n", .{ path, err });
         return err;
     };
@@ -59,7 +66,7 @@ pub fn main() !void {
         return;
     }
 
-    var fuzzy_ui = try ui.UI.init(allocator, files.items);
+    var fuzzy_ui = try ui.UI.init(allocator, io, init.environ_map, files.items);
     defer fuzzy_ui.deinit();
 
     const selected = try fuzzy_ui.run();
@@ -70,37 +77,21 @@ pub fn main() !void {
 
     if (selected) |file| {
         var buf: [4096]u8 = undefined;
-        var writer = std.fs.File.stdout().writer(&buf);
+        var writer = std.Io.File.stdout().writer(io, &buf);
         try writer.interface.print("{s}\n", .{file});
         try writer.interface.flush();
     }
 }
 
-/// Recursively collect all files from a directory tree.
-///
-/// This function performs a depth-first traversal of the directory tree,
-/// collecting all file paths. It automatically skips:
-/// - Hidden directories (starting with '.')
-/// - Common build artifacts (node_modules, target, zig-cache, zig-out)
-/// - Directories without read permissions
-///
-/// Memory for each path is allocated and must be freed by the caller.
-///
-/// Arguments:
-///   allocator: Memory allocator for path strings
-///   path: Starting directory path
-///   files: ArrayList to append found file paths to
-///
-/// Returns: Error if directory cannot be opened or memory allocation fails
-fn collectFiles(allocator: std.mem.Allocator, path: []const u8, files: *std.ArrayList([]const u8)) !void {
-    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch |err| {
+fn collectFiles(allocator: std.mem.Allocator, io: std.Io, path: []const u8, files: *std.ArrayList([]const u8)) !void {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         if (err == error.AccessDenied) return;
         return err;
     };
-    defer dir.close();
+    defer dir.close(io);
 
     var iter = dir.iterate();
-    while (try iter.next()) |entry| {
+    while (try iter.next(io)) |entry| {
         const full_path = try std.fs.path.join(allocator, &.{ path, entry.name });
 
         switch (entry.kind) {
@@ -118,7 +109,7 @@ fn collectFiles(allocator: std.mem.Allocator, path: []const u8, files: *std.Arra
                     continue;
                 }
 
-                collectFiles(allocator, full_path, files) catch {};
+                collectFiles(allocator, io, full_path, files) catch {};
                 allocator.free(full_path);
             },
             else => {
@@ -128,25 +119,23 @@ fn collectFiles(allocator: std.mem.Allocator, path: []const u8, files: *std.Arra
     }
 }
 
-/// Filter-only mode: read file paths from stdin, apply fuzzy matching, output matches.
-/// Compatible with fzf -f and sk -f for benchmarking.
-fn filterMode(allocator: std.mem.Allocator, query: []const u8) !void {
-    const stdin = std.fs.File.stdin();
+fn filterMode(allocator: std.mem.Allocator, io: std.Io, query: []const u8) !void {
+    const stdin = std.Io.File.stdin();
 
-    // Read all lines from stdin
     var files: std.ArrayList([]const u8) = .empty;
     defer {
         for (files.items) |file| allocator.free(file);
         files.deinit(allocator);
     }
 
-    // Read entire stdin and split by newlines
     var buf_list: std.ArrayList(u8) = .empty;
     defer buf_list.deinit(allocator);
 
+    var read_buf: [8192]u8 = undefined;
     var tmp: [8192]u8 = undefined;
+    var reader = stdin.reader(io, &read_buf);
     while (true) {
-        const n = try stdin.read(&tmp);
+        const n = try reader.interface.readSliceShort(&tmp);
         if (n == 0) break;
         try buf_list.appendSlice(allocator, tmp[0..n]);
     }
@@ -162,15 +151,11 @@ fn filterMode(allocator: std.mem.Allocator, query: []const u8) !void {
         try files.append(allocator, owned);
     }
 
-    // Apply fuzzy matching
     const matches = try fuzzy.filterFiles(allocator, files.items, query);
     defer allocator.free(matches);
 
-    // Output matches to stdout
-    const stdout = std.fs.File.stdout();
     var write_buf: [4096]u8 = undefined;
-    var writer = stdout.writer(&write_buf);
-
+    var writer = std.Io.File.stdout().writer(io, &write_buf);
     for (matches) |match| {
         try writer.interface.print("{s}\n", .{match.path});
     }

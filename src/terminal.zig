@@ -1,55 +1,43 @@
-//! Terminal control and raw mode management.
-//!
-//! This module provides cross-platform terminal manipulation including:
-//! - Raw mode (character-by-character input without echo)
-//! - ANSI escape sequences for cursor control and colors
-//! - Terminal size detection
-//! - Key press reading and parsing
-//!
-//! Always use the Terminal struct with defer to ensure proper cleanup:
-//!   var term = try Terminal.init();
-//!   defer term.deinit();
+//! Terminal control and raw mode management for Zig 0.16's std.Io API.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Terminal controller with raw mode support.
-///
-/// Automatically saves and restores terminal settings.
-/// Use init()/deinit() pattern to ensure cleanup.
 pub const Terminal = struct {
     original_termios: if (builtin.os.tag != .windows) std.posix.termios else void,
-    stdin: std.fs.File,
-    stdout: std.fs.File,
+    stdin: std.Io.File,
+    stdout: std.Io.File,
+    io: std.Io,
 
-    pub fn init() !Terminal {
-        const stdin = std.fs.File.stdin();
-        const stdout = std.fs.File.stdout();
+    pub fn init(io: std.Io) !Terminal {
+        const stdin = std.Io.File.stdin();
+        const stdout = std.Io.File.stdout();
 
         var term: Terminal = undefined;
         term.stdin = stdin;
         term.stdout = stdout;
+        term.io = io;
 
         if (builtin.os.tag != .windows) {
             term.original_termios = try std.posix.tcgetattr(stdin.handle);
 
             var raw = term.original_termios;
-            raw.lflag.ECHO = false; // Don't echo characters
-            raw.lflag.ICANON = false; // Disable canonical mode (line buffering)
-            raw.lflag.ISIG = false; // Disable signal generation
-            raw.lflag.IEXTEN = false; // Disable extended input processing
+            raw.lflag.ECHO = false;
+            raw.lflag.ICANON = false;
+            raw.lflag.ISIG = false;
+            raw.lflag.IEXTEN = false;
 
-            raw.iflag.IXON = false; // Disable flow control
-            raw.iflag.ICRNL = false; // Don't translate CR to NL
+            raw.iflag.IXON = false;
+            raw.iflag.ICRNL = false;
             raw.iflag.BRKINT = false;
             raw.iflag.INPCK = false;
             raw.iflag.ISTRIP = false;
 
-            raw.oflag.OPOST = false; // Disable output processing
+            raw.oflag.OPOST = false;
 
-            raw.cflag.CSIZE = .CS8; // 8-bit characters
-            raw.cc[@intFromEnum(std.posix.V.TIME)] = 0; // No timeout
-            raw.cc[@intFromEnum(std.posix.V.MIN)] = 1; // Read at least 1 byte
+            raw.cflag.CSIZE = .CS8;
+            raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+            raw.cc[@intFromEnum(std.posix.V.MIN)] = 1;
 
             try std.posix.tcsetattr(stdin.handle, .FLUSH, raw);
         }
@@ -64,26 +52,28 @@ pub const Terminal = struct {
     }
 
     pub fn clearScreen(self: *Terminal) !void {
-        try self.stdout.writeAll("\x1b[2J\x1b[H");
+        try std.Io.File.writeStreamingAll(self.stdout, self.io, "\x1b[2J\x1b[H");
     }
 
     pub fn moveCursor(self: *Terminal, row: usize, col: usize) !void {
         var buf: [32]u8 = undefined;
         const cmd = try std.fmt.bufPrint(&buf, "\x1b[{d};{d}H", .{ row, col });
-        try self.stdout.writeAll(cmd);
+        try std.Io.File.writeStreamingAll(self.stdout, self.io, cmd);
     }
 
     pub fn hideCursor(self: *Terminal) !void {
-        try self.stdout.writeAll("\x1b[?25l");
+        try std.Io.File.writeStreamingAll(self.stdout, self.io, "\x1b[?25l");
     }
 
     pub fn showCursor(self: *Terminal) !void {
-        try self.stdout.writeAll("\x1b[?25h");
+        try std.Io.File.writeStreamingAll(self.stdout, self.io, "\x1b[?25h");
     }
 
     pub fn readByte(self: *Terminal) !u8 {
         var byte: [1]u8 = undefined;
-        const n = try self.stdin.read(&byte);
+        var buf: [1]u8 = undefined;
+        var reader = self.stdin.reader(self.io, &buf);
+        const n = try reader.interface.readSliceShort(&byte);
         if (n == 0) return error.EndOfStream;
         return byte[0];
     }
@@ -131,7 +121,6 @@ pub fn readKey(term: *Terminal) !KeyPress {
         127 => return KeyPress{ .key = .backspace },
         '\r', '\n' => return KeyPress{ .key = .enter },
         27 => {
-            // Try to read next byte
             const next = term.readByte() catch {
                 return KeyPress{ .key = .escape };
             };
@@ -145,7 +134,7 @@ pub fn readKey(term: *Terminal) !KeyPress {
                         'C' => .right,
                         'D' => .left,
                         '3' => blk: {
-                            _ = try term.readByte(); // consume '~'
+                            _ = try term.readByte();
                             break :blk .delete;
                         },
                         else => .unknown,
@@ -165,19 +154,12 @@ pub fn readKey(term: *Terminal) !KeyPress {
 }
 
 test "key parsing" {
-    // Test special character recognition
-    var term = try Terminal.init();
-    defer term.deinit();
-
-    // We can't easily test actual reading, but we can test the key mapping logic
-    // by verifying the key constants are correct
     try std.testing.expect(Key.ctrl_c != Key.char);
     try std.testing.expect(Key.enter != Key.unknown);
     try std.testing.expect(Key.up != Key.down);
 }
 
 test "ansi escape sequences" {
-    // Test that our ANSI codes are valid
     const clear_screen = "\x1b[2J\x1b[H";
     const hide_cursor = "\x1b[?25l";
     const show_cursor = "\x1b[?25h";

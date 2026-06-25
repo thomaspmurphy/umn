@@ -1,23 +1,13 @@
 //! Interactive terminal UI for fuzzy file finding.
-//!
-//! This module implements the main user interface loop with:
-//! - Real-time fuzzy matching as you type
-//! - Keyboard navigation (arrows, enter, escape)
-//! - Scrolling for long result lists
-//! - Visual highlighting of selected item
-//!
-//! Uses Zig 0.16's buffered writer interface for efficient rendering.
 
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 const terminal = @import("terminal.zig");
 
-/// Interactive UI state and event loop.
-///
-/// Manages user input, fuzzy matching, and terminal rendering.
-/// Call init() to create and run() to start the interactive loop.
 pub const UI = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
     term: terminal.Terminal,
     files: []const []const u8,
     query: std.ArrayList(u8),
@@ -29,7 +19,6 @@ pub const UI = struct {
 
     const spinner_chars = [_]u8{ '|', '/', '-', '\\' };
 
-    // ANSI color codes
     const COLOR_RESET = "\x1b[0m";
     const COLOR_CYAN = "\x1b[36m";
     const COLOR_BRIGHT_WHITE = "\x1b[97m";
@@ -38,8 +27,13 @@ pub const UI = struct {
     const COLOR_GREEN = "\x1b[32m";
     const COLOR_REVERSE = "\x1b[7m";
 
-    pub fn init(allocator: std.mem.Allocator, files: []const []const u8) !UI {
-        var term = try terminal.Terminal.init();
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        environ_map: *const std.process.Environ.Map,
+        files: []const []const u8,
+    ) !UI {
+        var term = try terminal.Terminal.init(io);
         errdefer term.deinit();
 
         const query: std.ArrayList(u8) = .empty;
@@ -48,6 +42,8 @@ pub const UI = struct {
 
         return UI{
             .allocator = allocator,
+            .io = io,
+            .environ_map = environ_map,
             .term = term,
             .files = files,
             .query = query,
@@ -74,8 +70,7 @@ pub const UI = struct {
     }
 
     fn openWithEditor(self: *UI, file_path: []const u8) !void {
-        const editor = std.posix.getenv("EDITOR") orelse {
-            // No EDITOR set, just print the path and exit
+        const editor = self.environ_map.get("EDITOR") orelse {
             try self.term.clearScreen();
             try self.term.moveCursor(1, 1);
             try self.term.showCursor();
@@ -83,31 +78,31 @@ pub const UI = struct {
             std.process.exit(0);
         };
 
-        // Restore terminal before launching editor
         try self.term.clearScreen();
         try self.term.moveCursor(1, 1);
         try self.term.showCursor();
         self.term.deinit();
 
-        // Launch editor
-        var child = std.process.Child.init(&.{ editor, file_path }, self.allocator);
-        child.stdin_behavior = .Inherit;
-        child.stdout_behavior = .Inherit;
-        child.stderr_behavior = .Inherit;
-
-        _ = child.spawnAndWait() catch |err| {
-            // Editor failed, print error and file path
+        var child = std.process.spawn(self.io, .{
+            .argv = &.{ editor, file_path },
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        }) catch |err| {
             std.debug.print("Failed to launch editor '{s}': {}\nFile: {s}\n", .{ editor, err, file_path });
             std.process.exit(1);
         };
 
-        // Reinitialize terminal after editor closes
-        self.term = terminal.Terminal.init() catch |err| {
+        _ = child.wait(self.io) catch |err| {
+            std.debug.print("Editor '{s}' failed: {}\n", .{ editor, err });
+            std.process.exit(1);
+        };
+
+        self.term = terminal.Terminal.init(self.io) catch |err| {
             std.debug.print("Failed to restore terminal: {}\n", .{err});
             std.process.exit(1);
         };
 
-        // Clear and redraw
         try self.term.clearScreen();
     }
 
@@ -131,7 +126,7 @@ pub const UI = struct {
         const height = size.height;
 
         try self.term.moveCursor(1, 1);
-        var writer = self.term.stdout.writer(&self.write_buffer);
+        var writer = self.term.stdout.writer(self.io, &self.write_buffer);
         const spinner_char = self.getSpinnerChar();
         try writer.interface.print("{s}{c}{s} {s}{s}{s}", .{ COLOR_CYAN, spinner_char, COLOR_RESET, COLOR_BRIGHT_WHITE, self.query.items, COLOR_RESET });
         try writer.interface.flush();
@@ -213,7 +208,7 @@ pub const UI = struct {
                     if (self.matches.len > 0) {
                         const selected = self.matches[self.selected_index].path;
                         try self.openWithEditor(selected);
-                        try self.render(); // Refresh UI after editor closes
+                        try self.render();
                     }
                 },
                 .ctrl_c, .escape => {
