@@ -1,8 +1,5 @@
 //! umn - Interactive file finder with fuzzy matching
 //!
-//! This is the main entry point for the umn application.
-//! Uses Zig 0.16's std.Io interface with buffered writers.
-//!
 //! Usage:
 //!   umn [directory]       # Interactive search in directory (default: current)
 //!   umn -f <query>        # Filter mode: read stdin, output matches
@@ -11,11 +8,28 @@ const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 const ui = @import("ui.zig");
 
+pub const SharedFiles = struct {
+    mutex: std.Io.Mutex = .init,
+    list: std.ArrayList([]const u8) = .empty,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+const CollectorArgs = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    shared: *SharedFiles,
+};
+
+fn collectorThread(args: CollectorArgs) void {
+    collectFiles(args.allocator, args.io, args.path, args.shared) catch {};
+    args.shared.done.store(true, .release);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
 
-    // Collect args from the new args iterator
     var args_iter = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args_iter.deinit();
 
@@ -26,7 +40,6 @@ pub fn main(init: std.process.Init) !void {
     }
     const args = args_list.items;
 
-    // Check for filter-only mode (like fzf -f)
     if (args.len > 2 and (std.mem.eql(u8, args[1], "--filter") or std.mem.eql(u8, args[1], "-f"))) {
         try filterMode(allocator, io, args[2]);
         return;
@@ -36,7 +49,6 @@ pub fn main(init: std.process.Init) !void {
     const path = if (args.len > 1) blk: {
         if (args[1].len > 0 and args[1][0] == '~') {
             const home = init.environ_map.get("HOME") orelse break :blk args[1];
-
             if (args[1].len == 1) {
                 break :blk home;
             } else if (args[1].len > 1 and args[1][1] == '/') {
@@ -48,25 +60,21 @@ pub fn main(init: std.process.Init) !void {
         break :blk args[1];
     } else ".";
 
-    var files: std.ArrayList([]const u8) = .empty;
+    var shared = SharedFiles{};
     defer {
-        for (files.items) |file| {
-            allocator.free(file);
-        }
-        files.deinit(allocator);
+        for (shared.list.items) |f| allocator.free(f);
+        shared.list.deinit(allocator);
     }
 
-    collectFiles(allocator, io, path, &files) catch |err| {
-        std.debug.print("Error reading directory '{s}': {}\n", .{ path, err });
-        return err;
-    };
+    const thread = try std.Thread.spawn(.{}, collectorThread, .{CollectorArgs{
+        .allocator = allocator,
+        .io = io,
+        .path = path,
+        .shared = &shared,
+    }});
+    defer thread.join();
 
-    if (files.items.len == 0) {
-        std.debug.print("No files found in {s}\n", .{path});
-        return;
-    }
-
-    var fuzzy_ui = try ui.UI.init(allocator, io, init.environ_map, files.items);
+    var fuzzy_ui = try ui.UI.init(allocator, io, init.environ_map, &shared);
     defer fuzzy_ui.deinit();
 
     const selected = try fuzzy_ui.run();
@@ -83,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn collectFiles(allocator: std.mem.Allocator, io: std.Io, path: []const u8, files: *std.ArrayList([]const u8)) !void {
+fn collectFiles(allocator: std.mem.Allocator, io: std.Io, path: []const u8, shared: *SharedFiles) !void {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         if (err == error.AccessDenied) return;
         return err;
@@ -96,7 +104,10 @@ fn collectFiles(allocator: std.mem.Allocator, io: std.Io, path: []const u8, file
 
         switch (entry.kind) {
             .file => {
-                try files.append(allocator, full_path);
+                shared.mutex.lockUncancelable(io);
+                const result = shared.list.append(allocator, full_path);
+                shared.mutex.unlock(io);
+                result catch allocator.free(full_path);
             },
             .directory => {
                 if (entry.name[0] == '.' or
@@ -108,13 +119,10 @@ fn collectFiles(allocator: std.mem.Allocator, io: std.Io, path: []const u8, file
                     allocator.free(full_path);
                     continue;
                 }
-
-                collectFiles(allocator, io, full_path, files) catch {};
+                collectFiles(allocator, io, full_path, shared) catch {};
                 allocator.free(full_path);
             },
-            else => {
-                allocator.free(full_path);
-            },
+            else => allocator.free(full_path),
         }
     }
 }
@@ -163,21 +171,16 @@ fn filterMode(allocator: std.mem.Allocator, io: std.Io, query: []const u8) !void
 }
 
 test "file exclusion patterns" {
-    // Test that our exclusion logic works for common patterns
     const excluded_names = [_][]const u8{ ".hidden", "node_modules", "target", "zig-cache", "zig-out" };
-
     for (excluded_names) |name| {
-        // Simulate the exclusion check from collectFiles
         const should_exclude = name[0] == '.' or
             std.mem.eql(u8, name, "node_modules") or
             std.mem.eql(u8, name, "target") or
             std.mem.eql(u8, name, "zig-cache") or
             std.mem.eql(u8, name, "zig-out");
-
         try std.testing.expect(should_exclude);
     }
 
-    // Test that normal directories are not excluded
     const normal_names = [_][]const u8{ "src", "docs", "examples", "bin" };
     for (normal_names) |name| {
         const should_exclude = name[0] == '.' or
@@ -185,21 +188,18 @@ test "file exclusion patterns" {
             std.mem.eql(u8, name, "target") or
             std.mem.eql(u8, name, "zig-cache") or
             std.mem.eql(u8, name, "zig-out");
-
         try std.testing.expect(!should_exclude);
     }
 }
 
 test "tilde expansion logic" {
-    // Test the tilde expansion logic used in main
     const test_cases = [_]struct { input: []const u8, should_expand: bool }{
         .{ .input = "~", .should_expand = true },
         .{ .input = "~/projects", .should_expand = true },
         .{ .input = "/absolute/path", .should_expand = false },
         .{ .input = "relative/path", .should_expand = false },
-        .{ .input = "~user", .should_expand = false }, // We don't support ~user syntax
+        .{ .input = "~user", .should_expand = false },
     };
-
     for (test_cases) |case| {
         const should_expand = case.input.len > 0 and case.input[0] == '~' and
             (case.input.len == 1 or case.input[1] == '/');

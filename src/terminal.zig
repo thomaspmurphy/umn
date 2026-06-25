@@ -71,11 +71,20 @@ pub const Terminal = struct {
 
     pub fn readByte(self: *Terminal) !u8 {
         var byte: [1]u8 = undefined;
-        var buf: [1]u8 = undefined;
-        var reader = self.stdin.reader(self.io, &buf);
-        const n = try reader.interface.readSliceShort(&byte);
+        var scatter = [1][]u8{byte[0..]};
+        const n = try self.stdin.readStreaming(self.io, &scatter);
         if (n == 0) return error.EndOfStream;
         return byte[0];
+    }
+
+    pub fn hasInput(self: *Terminal, timeout_ms: i32) bool {
+        var pfd = [1]std.posix.pollfd{.{
+            .fd = self.stdin.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const n = std.posix.poll(&pfd, timeout_ms) catch return false;
+        return n > 0;
     }
 
     pub fn getTerminalSize(self: *Terminal) !struct { width: u16, height: u16 } {

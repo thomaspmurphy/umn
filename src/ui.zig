@@ -3,15 +3,17 @@
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
 const terminal = @import("terminal.zig");
+const main = @import("main.zig");
 
 pub const UI = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     term: terminal.Terminal,
-    files: []const []const u8,
+    shared: *main.SharedFiles,
     query: std.ArrayList(u8),
     matches: []fuzzy.MatchResult,
+    total_files: usize,
     selected_index: usize,
     scroll_offset: usize,
     write_buffer: [4096]u8,
@@ -31,23 +33,20 @@ pub const UI = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         environ_map: *const std.process.Environ.Map,
-        files: []const []const u8,
+        shared: *main.SharedFiles,
     ) !UI {
         var term = try terminal.Terminal.init(io);
         errdefer term.deinit();
-
-        const query: std.ArrayList(u8) = .empty;
-
-        const matches = try fuzzy.filterFiles(allocator, files, "");
 
         return UI{
             .allocator = allocator,
             .io = io,
             .environ_map = environ_map,
             .term = term,
-            .files = files,
-            .query = query,
-            .matches = matches,
+            .shared = shared,
+            .query = .empty,
+            .matches = &.{},
+            .total_files = 0,
             .selected_index = 0,
             .scroll_offset = 0,
             .write_buffer = undefined,
@@ -107,15 +106,22 @@ pub const UI = struct {
     }
 
     pub fn updateMatches(self: *UI) !void {
+        // Snapshot the file list under the lock so the collector thread
+        // can keep appending without racing against the fuzzy filter.
+        self.shared.mutex.lockUncancelable(self.io);
+        const snapshot = try self.allocator.dupe([]const u8, self.shared.list.items);
+        self.total_files = snapshot.len;
+        self.shared.mutex.unlock(self.io);
+        defer self.allocator.free(snapshot);
+
         self.allocator.free(self.matches);
-        self.matches = try fuzzy.filterFiles(self.allocator, self.files, self.query.items);
+        self.matches = try fuzzy.filterFiles(self.allocator, snapshot, self.query.items);
 
         if (self.selected_index >= self.matches.len and self.matches.len > 0) {
             self.selected_index = self.matches.len - 1;
         } else if (self.matches.len == 0) {
             self.selected_index = 0;
         }
-        self.scroll_offset = 0;
     }
 
     pub fn render(self: *UI) !void {
@@ -125,14 +131,16 @@ pub const UI = struct {
         const size = try self.term.getTerminalSize();
         const height = size.height;
 
+        const collecting = !self.shared.done.load(.acquire);
+        const spinner_char = if (collecting) self.getSpinnerChar() else ' ';
+
         try self.term.moveCursor(1, 1);
         var writer = self.term.stdout.writer(self.io, &self.write_buffer);
-        const spinner_char = self.getSpinnerChar();
         try writer.interface.print("{s}{c}{s} {s}{s}{s}", .{ COLOR_CYAN, spinner_char, COLOR_RESET, COLOR_BRIGHT_WHITE, self.query.items, COLOR_RESET });
         try writer.interface.flush();
 
         try self.term.moveCursor(2, 1);
-        try writer.interface.print("{s}Matches: {s}{d}{s}/{s}{d}{s}", .{ COLOR_DIM, COLOR_YELLOW, self.matches.len, COLOR_RESET, COLOR_DIM, self.files.len, COLOR_RESET });
+        try writer.interface.print("{s}{d} matches / {d} files{s}", .{ COLOR_DIM, self.matches.len, self.total_files, COLOR_RESET });
         try writer.interface.flush();
 
         const visible_lines = if (height > 3) height - 3 else 0;
@@ -140,7 +148,7 @@ pub const UI = struct {
 
         if (self.selected_index < self.scroll_offset) {
             self.scroll_offset = self.selected_index;
-        } else if (self.selected_index >= self.scroll_offset + max_matches) {
+        } else if (max_matches > 0 and self.selected_index >= self.scroll_offset + max_matches) {
             self.scroll_offset = self.selected_index - max_matches + 1;
         }
 
@@ -153,14 +161,14 @@ pub const UI = struct {
 
             try self.term.moveCursor(row, 1);
 
-            const max_path_len = if (size.width > 10) size.width - 8 else 1;
+            const max_path_len = if (size.width > 4) size.width - 4 else 1;
             const display_path = if (match.path.len > max_path_len)
                 match.path[0..max_path_len]
             else
                 match.path;
 
             if (match_idx == self.selected_index) {
-                try writer.interface.print("  {s}{s}{s}{s}", .{ COLOR_GREEN, COLOR_REVERSE, display_path, COLOR_RESET });
+                try writer.interface.print("{s}>{s} {s}{s}{s}", .{ COLOR_GREEN, COLOR_RESET, COLOR_REVERSE, display_path, COLOR_RESET });
             } else {
                 try writer.interface.print("  {s}", .{display_path});
             }
@@ -174,13 +182,34 @@ pub const UI = struct {
     pub fn run(self: *UI) !?[]const u8 {
         try self.render();
 
+        var last_file_count: usize = 0;
+
         while (true) {
+            // Refresh display when the collector has added new files.
+            {
+                self.shared.mutex.lockUncancelable(self.io);
+                const current_count = self.shared.list.items.len;
+                self.shared.mutex.unlock(self.io);
+
+                if (current_count != last_file_count) {
+                    last_file_count = current_count;
+                    self.advanceSpinner();
+                    try self.updateMatches();
+                    try self.render();
+                }
+            }
+
+            // Wait up to 50ms for a keypress; loop back to check for new
+            // files if nothing arrives.
+            if (!self.term.hasInput(50)) continue;
+
             const key_press = try terminal.readKey(&self.term);
 
             switch (key_press.key) {
                 .char => {
                     try self.query.append(self.allocator, key_press.char);
                     self.advanceSpinner();
+                    self.scroll_offset = 0;
                     try self.updateMatches();
                     try self.render();
                 },
@@ -188,6 +217,7 @@ pub const UI = struct {
                     if (self.query.items.len > 0) {
                         _ = self.query.pop();
                         self.advanceSpinner();
+                        self.scroll_offset = 0;
                         try self.updateMatches();
                         try self.render();
                     }
