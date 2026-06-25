@@ -51,7 +51,7 @@ Once running, use:
 
 ## Requirements
 
-- Zig 0.16.0-dev or later
+- Zig 0.16.0 or later
 - Unix-like system (Linux, macOS, BSD) or Windows
 - Terminal with ANSI escape code support
  
@@ -60,15 +60,6 @@ Verify your Zig version:
 ```bash
 zig version
 ```
-
-## Tutorial
-
-See [TUTORIAL.md](TUTORIAL.md) for a comprehensive guide covering:
-- Zig 0.16 I/O interface changes
-- Terminal raw mode and ANSI codes
-- Fuzzy matching algorithms
-- Interactive UI development
-- Future async/await patterns
 
 ## Architecture
 
